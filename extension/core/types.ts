@@ -32,13 +32,13 @@ export function normalizeAnswerLength(raw: unknown): AnswerLength {
 
 /** User-tunable sidebar / highlight appearance (persisted in extension storage). */
 export interface UiAppearance {
-  /** CSS hex color for highlight marks and sidebar accents, e.g. `#c9a227`. */
+  /** CSS hex color for highlight marks and sidebar accents, e.g. `#3b82f6`. */
   highlightColor: string;
   highlightStyle: HighlightStyle;
 }
 
 export const DEFAULT_UI_APPEARANCE: UiAppearance = {
-  highlightColor: "#c9a227",
+  highlightColor: "#3b82f6",
   highlightStyle: "classic",
 };
 

@@ -143,3 +143,47 @@ await test('normal completed HTTP streams still return the full answer', async (
   const result = await parseConversationStream(response(sse(message('Complete answer.')) + 'data: [DONE]\n\n'), 'token', 'agent');
   assert.equal(result.reply, 'Complete answer.');
 });
+
+await test('a batched append and compact continuations finish the bold heading', async () => {
+  const raw = sse(message('**1')) + sse({ o: 'patch', v: [
+    { p: '/message/content/parts/0', o: 'append', v: '. Both dev' },
+    { v: ' and prod' },
+  ] }) + sse({ v: ' use the same Transact' }) +
+    sse({o:'patch', v:[{p:'/message/metadata/extra',o:'add',v:1}]}) +
+    sse({ v: [{p:'/message/content/parts/0', o:'append', v:' endpoint.**'}] }) +
+    sse({p:'/message/status',o:'replace',v:'finished_successfully'});
+  assert.equal((await parseConversationStream(response(raw),'token','agent')).reply,
+    '**1. Both dev and prod use the same Transact endpoint.**');
+});
+
+await test('a handoff does not end when a catchup replays the HTTP DONE marker', async () => {
+  const initial = sse(message('**1')) + sse({type:'stream_handoff'}) + 'data: [DONE]\n\n';
+  scenario = socket => {
+    socket.receive({encoded_item:'data: [DONE]\n\n'});
+    socket.receive({encoded_item:sse({p:'/message/content/parts/0',o:'append',v:'. Full answer.**'})});
+    socket.receive({encoded_item:sse({type:'message_stream_complete'})});
+  };
+  assert.equal((await recover(undefined, 300, initial)).reply, '**1. Full answer.**');
+});
+
+await test('a completion from an unrelated topic cannot end this reply', async () => {
+  scenario = socket => {
+    socket.receive({topic_id:'other-topic', ...message('Unrelated.', 'finished_successfully')});
+    socket.receive({topic_id:'test-topic', ...message('Right reply.', 'finished_successfully')});
+  };
+  assert.equal((await recover()).reply,'Right reply.');
+});
+
+await test('process the entire catchup before accepting completion', async () => {
+  scenario = socket => socket.receive({reply:{catchups:[
+    {encoded_item:sse(message('**1')) + 'data: [DONE]\n\n'},
+    {encoded_item:sse(message('**1. Complete.**','finished_successfully'))},
+  ]}});
+  assert.equal((await recover()).reply,'**1. Complete.**');
+});
+
+await test('a typed delta can replace the complete parts array', async () => {
+  const raw = sse(message('**1')) + sse({type:'delta',p:'/message/content/parts',o:'replace',v:['**1. Complete.**']}) +
+    sse({type:'message_stream_complete'});
+  assert.equal((await parseConversationStream(response(raw),'token','agent')).reply, '**1. Complete.**');
+});

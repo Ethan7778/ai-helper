@@ -77,6 +77,7 @@ export async function bootEngine(adapter: SiteAdapter): Promise<() => void> {
     log.warn(msg, err instanceof Error ? err.message : err ?? "");
   };
 
+  const pendingReplies = new WeakSet<object>();
   const persist = async () => {
     if (!isExtensionAlive()) {
       markDead();
@@ -84,7 +85,10 @@ export async function bootEngine(adapter: SiteAdapter): Promise<() => void> {
     }
     try {
       // Draft highlights (no replies yet) stay in memory only.
-      await saveThreads(adapter.siteId, conversationId, withReplies(threads));
+      const committed = threads.map(t => ({
+        ...t, replies: t.replies.filter(reply => !pendingReplies.has(reply)),
+      }));
+      await saveThreads(adapter.siteId, conversationId, withReplies(committed));
     } catch (err) {
       markDead(err);
       throw err instanceof Error ? err : new Error(String(err));
@@ -307,21 +311,13 @@ export async function bootEngine(adapter: SiteAdapter): Promise<() => void> {
 
       const current = threads[idx];
       const includeSummary = summaryEnabled;
-      threads[idx] = {
-        ...current,
-        replies: [
-          ...current.replies,
-          { role: "user", text: question, images: images?.map(({ id, name, previewDataUrl }) => ({ id, name, previewDataUrl })), ts: Date.now() },
-        ],
+      const pending = {
+        role: "user" as const, text: question, ts: Date.now(),
+        images: images?.map(({ id, name, previewDataUrl }) => ({ id, name, previewDataUrl })),
       };
-      try {
-        await persist();
-      } catch (err) {
-        return {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
+      pendingReplies.add(pending);
+      threads[idx] = { ...current, replies: [...current.replies, pending] };
+      // Show immediately, but only save the turn once the provider answers.
       sidebar.setThreads(threads);
       sidebar.focusThread(thread.id);
 
@@ -346,6 +342,15 @@ export async function bootEngine(adapter: SiteAdapter): Promise<() => void> {
         text => onPartial?.(splitSummaryReply(text, includeSummary).text)
       );
 
+      if (!result.ok || !result.reply) {
+        const live = threads.find(t => t.id === thread.id);
+        if (live?.replies.includes(pending)) {
+          live.replies = live.replies.filter(reply => reply !== pending);
+          sidebar.setThreads(threads);
+        }
+        return { ok: false, error: result.error || "No reply received. Try again." };
+      }
+      pendingReplies.delete(pending);
       const answer = result.reply ? splitSummaryReply(result.reply, includeSummary) : undefined;
       if (answer) result.reply = answer.text;
 

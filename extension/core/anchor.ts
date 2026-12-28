@@ -11,7 +11,7 @@ import {
 /** Convert `#rrggbb` to `rgba(r,g,b,a)`. Falls back to gold if invalid. */
 export function hexToRgba(hex: string, alpha: number): string {
   const m = /^#([0-9a-fA-F]{6})$/.exec(hex.trim());
-  if (!m) return `rgba(201, 162, 39, ${alpha})`;
+  if (!m) return `rgba(59, 130, 246, ${alpha})`;
   const n = parseInt(m[1]!, 16);
   const r = (n >> 16) & 255;
   const g = (n >> 8) & 255;
