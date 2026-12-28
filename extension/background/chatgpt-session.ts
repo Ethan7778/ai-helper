@@ -17,7 +17,6 @@ const CONVERSATION_URLS = [
   "https://chatgpt.com/backend-api/f/conversation",
   "https://chatgpt.com/backend-api/conversation",
 ];
-const MODELS_URL = "https://chatgpt.com/backend-api/models";
 
 export interface SessionCredentials {
   accessToken: string;
@@ -226,37 +225,6 @@ async function fetchSentinelTokens(
   return out;
 }
 
-async function resolveModel(
-  accessToken: string,
-  userAgent: string
-): Promise<string> {
-  try {
-    const res = await fetch(MODELS_URL, {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/json",
-        "User-Agent": userAgent,
-      },
-    });
-    if (!res.ok) {
-      log.warn(`models fetch HTTP ${res.status}; using auto`);
-      return "auto";
-    }
-    const data = (await res.json()) as {
-      models?: Array<{ slug?: string; title?: string }>;
-    };
-    const slug = data.models?.[0]?.slug;
-    if (slug) {
-      log.debug(`Using model "${slug}"`);
-      return slug;
-    }
-  } catch (err) {
-    log.warn(`models fetch failed; using auto`, err);
-  }
-  log.debug(`Using model "auto"`);
-  return "auto";
-}
-
 async function getChatGptWebSocketUrl(
   accessToken: string,
   userAgent: string
@@ -333,7 +301,9 @@ export async function recoverViaWebSocket(
     let messageId: string | undefined;
     let conversationId: string | undefined;
     // A resumed stream may contain only append deltas for the HTTP prefix.
-    let sseBuffer = initialSse;
+    let sseBuffer = initialSse + "\n";
+    const prefix = parseConversationSseText(initialSse);
+    let sawResumedText = false;
     let cmdId = 4;
     let framesSeen = 0;
     let encodedSeen = 0;
@@ -427,7 +397,10 @@ export async function recoverViaWebSocket(
         return;
       }
 
+      let complete = false;
       for (const frame of frames) {
+        const topic = (frame as { topic_id?: unknown } | null)?.topic_id;
+        if (typeof topic === "string" && topic !== topicId) continue;
         framesSeen += 1;
         const fType =
           frame && typeof frame === "object"
@@ -438,31 +411,35 @@ export async function recoverViaWebSocket(
         }
 
         const encodedChunks = collectEncodedSseFromWsFrame(frame);
-        for (const encoded of encodedChunks) {
-          encodedSeen += 1;
-          sseBuffer += `${encoded}\n`;
+        if (encodedChunks.length) {
+          encodedSeen += encodedChunks.length;
+          // Catchups can replay HTTP markers before delivering more deltas.
+          // Parse the whole batch before deciding whether the turn has ended.
+          const encoded = encodedChunks.join("\n");
+          sseBuffer += encoded + "\n";
           const parsed = parseConversationSseText(sseBuffer);
           if (parsed.conversationId) conversationId = parsed.conversationId;
           if (parsed.messageId) messageId = parsed.messageId;
-          if (parsed.reply) {
-            if (parsed.reply !== reply) resetIdleTimer();
+          if (parsed.reply && parsed.reply !== reply) {
+            if (parsed.reply !== prefix.reply) sawResumedText = true;
+            resetIdleTimer();
             reply = parsed.reply;
             emit(reply);
           }
-          const streamDone =
-            /(?:^|\n)data:\s*\[DONE\]\s*(?:\n|$)/.test(encoded) ||
-            parsed.finished;
-          if (streamDone && reply.trim()) {
-            finish(true);
-            return;
-          }
+          const done = /(?:^|\n)data:\s*\[DONE\]\s*(?:\n|$)/.test(encoded);
+          complete = (parsed.finished && (!prefix.finished || sawResumedText)) ||
+            (done && sawResumedText);
+          continue;
         }
 
         const direct = extractAssistantFromUnknownFrame(frame);
         if (direct) {
+          if (!direct.text && direct.messageId && messageId && direct.messageId !== messageId) continue;
+          complete = !!direct.finished;
           if (direct.text && (direct.finished || direct.text.length >= reply.length)) {
             if (direct.text !== reply) resetIdleTimer();
             reply = direct.text;
+            if (reply !== prefix.reply) sawResumedText = true;
             // Subsequent encoded append deltas can continue a direct snapshot.
             sseBuffer += `\ndata: ${JSON.stringify({ message: {
               id: direct.messageId,
@@ -473,12 +450,9 @@ export async function recoverViaWebSocket(
             emit(reply);
           }
           if (direct.messageId) messageId = direct.messageId;
-          if (direct.finished && reply.trim()) {
-            finish(true);
-            return;
-          }
         }
       }
+      if (complete && reply.trim()) finish(true);
     };
   });
 }
@@ -699,7 +673,8 @@ async function postConversation(
     history_and_training_disabled: true,
     force_paragen: false,
     force_rate_limit: false,
-    supports_buffering: true,
+    // Prefer inline streaming. Keep recovery for servers that hand off anyway.
+    supports_buffering: false,
     supported_encodings: ["v1"],
     client_contextual_info: {
       app_name: "chatgpt.com",
@@ -733,18 +708,22 @@ async function postConversation(
     });
 
     if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      log.error(
-        `conversation POST ${url} → HTTP ${res.status}`,
-        errText.slice(0, 400)
-      );
-      lastError = `ChatGPT conversation failed (HTTP ${res.status}). Reload and re-login if needed.`;
-
-      if (res.status === 401 || res.status === 403) {
-        throw new Error(
-          `ChatGPT session unavailable (HTTP ${res.status}). Reload chatgpt.com / re-login, then try again.`
-        );
+      log.error(`conversation POST ${url} → HTTP ${res.status}`);
+      if (res.status === 401) {
+        throw new Error("ChatGPT sign-in expired (HTTP 401). Sign in again, then retry.");
       }
+      if (res.status === 403) {
+        const data = await res.json().catch(() => null);
+        const code = data?.detail?.code ?? data?.error?.code ?? data?.code;
+        if (sideConversationId && ["conversation_not_found", "conversation_expired", "conversation_inaccessible"].includes(code)) {
+          throw new Error("ChatGPT can’t access this earlier conversation (HTTP 403). Start a new thread and reattach any pictures.");
+        }
+        if (["model_not_found", "model_not_available", "model_access_denied"].includes(code)) {
+          throw new Error("ChatGPT denied access to the requested model (HTTP 403). Check model availability in ChatGPT.");
+        }
+        throw new Error("ChatGPT declined this request (HTTP 403). Try a message in the main chat and complete any sign-in prompts, then retry here.");
+      }
+      lastError = `ChatGPT conversation failed (HTTP ${res.status}). Reload and re-login if needed.`;
       continue;
     }
 
@@ -792,7 +771,8 @@ export async function completeViaChatGptSession(
       creds.accessToken,
       creds.userAgent
     );
-    const model = await resolveModel(creds.accessToken, creds.userAgent);
+    // The first listed model is not necessarily available to this account.
+    const model = "auto";
     const result = await postConversation(
       creds.accessToken,
       creds.userAgent,

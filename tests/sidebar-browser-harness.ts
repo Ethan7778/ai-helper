@@ -8,6 +8,13 @@ function check(condition: unknown, message: string): asserts condition {
 }
 
 async function run() {
+  // This harness runs on a standalone page without extension APIs.
+  if (!globalThis.chrome?.storage) {
+    Object.assign(globalThis, { chrome: {
+      runtime: { id: "sidebar-test" },
+      storage: { local: { get: (_keys: string[], done: (data: object) => void) => done({}) } },
+    } });
+  }
   const outside = document.createElement('input');
   document.body.appendChild(outside);
   const makeThread = (id: string): Thread => ({
@@ -127,7 +134,7 @@ async function run() {
   const messages = shadow.querySelector<HTMLElement>('.messages')!;
   check(messages.scrollHeight > messages.clientHeight, 'Long answers must scroll vertically');
   check(getComputedStyle(body.parentElement!).flexShrink === '0', 'Messages must not shrink into overlapping answers');
-  check(body.textContent!.endsWith('END OF ANSWER'), 'The full answer must remain present');
+  check(body.textContent!.trimEnd().endsWith('END OF ANSWER'), 'The full answer must remain present');
   sidebar.destroy();
   document.getElementById('result')!.textContent = 'PASS: sidebar interactions, math layout, code preservation, horizontal code scrolling, and full long answers';
 }

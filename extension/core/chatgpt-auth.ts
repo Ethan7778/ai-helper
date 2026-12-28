@@ -10,6 +10,7 @@ export async function fetchAccessTokenFromPage(): Promise<{
 }> {
   const res = await fetch(SESSION_URL, {
     credentials: "include",
+    cache: "no-store",
     headers: { Accept: "application/json" },
   });
   if (res.status === 401 || res.status === 403) {

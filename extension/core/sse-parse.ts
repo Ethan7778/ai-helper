@@ -55,11 +55,57 @@ export function parseConversationSseText(text: string): SseParseResult {
     if (msg.id && msg.id !== messageId) {
       finished = false;
       reply = "";
+      lastPath = "";
+      lastOp = "append";
     }
     const chunk = extractTextFromMessage(msg);
     if (chunk) reply = chunk;
     if (msg.id) messageId = msg.id;
     if (msg.status) finished = msg.status === "finished_successfully";
+  };
+
+  // Compact v1 deltas omit unchanged fields. A batch is a container, not
+  // a new text operation; metadata inside it must not erase the text cursor.
+  const applyDelta = (event: Record<string, unknown>) => {
+    const { v } = event;
+    const path = typeof event.p === "string" ? event.p : lastPath;
+    const op = typeof event.o === "string" ? event.o : lastOp;
+    const compactPatch = event.o === undefined && event.p === undefined &&
+      Array.isArray(v) && v.some(item => item && typeof item === "object" && ("p" in item || "o" in item));
+    if (Array.isArray(v) && (op === "patch" || compactPatch)) {
+      for (const item of v) {
+        if (item && typeof item === "object") applyDelta(item as Record<string, unknown>);
+      }
+      return;
+    }
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const nested = v as Record<string, unknown>;
+      if (typeof nested.conversation_id === "string") conversationId = nested.conversation_id;
+      const msg = nested.message ?? (path === "/message" ? nested : undefined);
+      if (msg && typeof msg === "object") {
+        applyAssistantMessage(msg as Parameters<typeof applyAssistantMessage>[0]);
+        return;
+      }
+    }
+    if (!acceptsText) return;
+    if (path === "/message/status" && typeof v === "string") {
+      finished = v === "finished_successfully";
+      return;
+    }
+    if (path === "/message/content/parts" && Array.isArray(v)) {
+      const text = v.filter(part => typeof part === "string").join("");
+      if (op === "append") reply += text;
+      else if (op === "replace" || op === "add") reply = text;
+      lastPath = "/message/content/parts/0";
+      lastOp = "append";
+      return;
+    }
+    if (path && !/^\/message\/content\/parts\/(?:\d+|-)$/.test(path)) return;
+    if (typeof v !== "string") return;
+    lastPath = path;
+    lastOp = op;
+    if (op === "append" || (op === "add" && path.endsWith("/-"))) reply += v;
+    else if (op === "replace" || op === "add") reply = v;
   };
 
   for (const rawLine of text.split(/\r?\n/)) {
@@ -80,9 +126,11 @@ export function parseConversationSseText(text: string): SseParseResult {
       continue;
     }
 
+    if (!event || typeof event !== "object") continue;
     if (typeof event.type === "string") {
       eventTypes.push(event.type);
-      if (event.type === "message_stream_complete") finished = true;
+      if (event.type === "message_stream_complete" && acceptsText &&
+          (!event.message_id || !messageId || event.message_id === messageId)) finished = true;
     }
 
     if (typeof event.conversation_id === "string") {
@@ -130,86 +178,11 @@ export function parseConversationSseText(text: string): SseParseResult {
       continue;
     }
 
-    // Ignore other typed control events (markers, metadata, etc.)
-    if (typeof event.type === "string") {
-      continue;
-    }
-
+    if (event.type && event.type !== "delta" && event.type !== "message") continue;
     if (event.message && typeof event.message === "object") {
-      applyAssistantMessage(
-        event.message as {
-          id?: string;
-          author?: { role?: string };
-          content?: { parts?: unknown[] };
-        }
-      );
+      applyAssistantMessage(event.message as Parameters<typeof applyAssistantMessage>[0]);
     }
-
-    const v = event.v;
-    const p = typeof event.p === "string" ? event.p : undefined;
-    const o = typeof event.o === "string" ? event.o : undefined;
-    if (p !== undefined) lastPath = p;
-    if (o !== undefined) lastOp = o;
-    if (acceptsText && p === "/message/status" && typeof v === "string") {
-      finished = v === "finished_successfully";
-    }
-
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      const nested = v as {
-        conversation_id?: string;
-        message?: {
-          id?: string;
-          author?: { role?: string };
-          content?: { parts?: unknown[] };
-        };
-      };
-      if (typeof nested.conversation_id === "string") {
-        conversationId = nested.conversation_id;
-      }
-      if (nested.message) applyAssistantMessage(nested.message);
-    }
-
-    if (acceptsText && typeof v === "string") {
-      const path = p ?? lastPath;
-      const op = o ?? lastOp;
-      const isParts =
-        !path || path.includes("/parts/") || path.endsWith("/parts/0");
-      if (isParts) {
-        if (op === "append") reply += v;
-        else if (op === "replace" || op === "add") reply = v;
-      }
-    }
-
-    if (o === "patch" && Array.isArray(v)) {
-      for (const sub of v) {
-        if (!sub || typeof sub !== "object") continue;
-        const sp = sub as { p?: string; o?: string; v?: unknown };
-        if (acceptsText && sp.p === "/message/status" && typeof sp.v === "string") {
-          finished = sp.v === "finished_successfully";
-        }
-        if (acceptsText && typeof sp.v === "string" && (sp.p || "").includes("parts")) {
-          if (sp.o === "append") reply += sp.v;
-          else if (sp.o === "replace" || sp.o === "add") reply = sp.v;
-        }
-        if (
-          sp.v &&
-          typeof sp.v === "object" &&
-          (sp.v as { message?: unknown }).message
-        ) {
-          applyAssistantMessage(
-            (
-              sp.v as {
-                message: {
-                  id?: string;
-                  author?: { role?: string };
-                  content?: { parts?: unknown[] };
-                };
-              }
-            ).message
-          );
-        }
-      }
-    }
+    applyDelta(event);
   }
 
   // Fallback: scrape conversation_id / topic_id from anywhere in the stream.

@@ -100,6 +100,14 @@ const STYLES = `
 .hljs-type, .hljs-variable, .hljs-attribute { color: #ffcb6b; }
 .hljs-meta, .hljs-name, .hljs-tag { color: #89ddff; }
 .code-block { min-width: 0; max-width: 100%; }
+.view.file-hover::after {
+  content: "Drop pictures here";
+  position: absolute; inset: 8px; z-index: 10; pointer-events: none;
+  display: grid; place-items: center; border-radius: 14px;
+  border: 2px dashed var(--accent); color: var(--text);
+  background: color-mix(in srgb, var(--bg-elevated) 94%, transparent);
+  font-size: 16px; font-weight: 600;
+}
 .image-previews { display: flex; gap: 8px; flex-wrap: wrap; }
 .image-preview { position: relative; margin: 4px 0; }
 .image-preview img { width: 64px; height: 64px; object-fit: contain; border-radius: 8px; background: var(--bg-muted); }
@@ -142,10 +150,10 @@ const STYLES = `
   --text-muted: #777777;
   --border: #e6e6e1;
   --border-strong: #d6d6d0;
-  --accent: #c9a227;
-  --accent-soft: #e2c55a;
-  --accent-ring: rgba(201, 162, 39, 0.2);
-  --quote-bg: #fbf6e3;
+  --accent: #3b82f6;
+  --accent-soft: #93b9fc;
+  --accent-ring: rgba(59, 130, 246, 0.2);
+  --quote-bg: #e4eeff;
   --danger: #a33;
   --danger-bg: #f5eaea;
   --fab-bg: #0d0d0d;
@@ -170,7 +178,7 @@ const STYLES = `
     --text-muted: #9a9a9a;
     --border: #3a3a3c;
     --border-strong: #4a4a4c;
-    --quote-bg: rgba(201, 162, 39, 0.14);
+    --quote-bg: rgba(59, 130, 246, 0.14);
     --danger: #f07178;
     --danger-bg: rgba(240, 113, 120, 0.14);
     --fab-bg: #2a2a2c;
@@ -182,7 +190,7 @@ const STYLES = `
     --shadow: rgba(0,0,0,0.45);
     --code-inline-bg: #3a3a3c;
     --stream-dot: #f2f2f2;
-    --live: #e2c55a;
+    --live: #93b9fc;
   }
 }
 * {
@@ -798,7 +806,7 @@ const STYLES = `
   cursor: default;
 }
 .preview-mark.classic {
-  background: var(--preview-fill, rgba(201, 162, 39, 0.45));
+  background: var(--preview-fill, rgba(59, 130, 246, 0.45));
 }
 .preview-mark.underline {
   background-color: transparent;
@@ -1736,6 +1744,29 @@ export class Sidebar {
     const view = document.createElement("div");
     view.className = "view";
     view.dataset.threadId = thread.id;
+    // Capture file drops across the thread before the host chat handles them.
+    const handleFiles = (event: DragEvent) => {
+      const transfer = event.dataTransfer;
+      if (!transfer || (!transfer.types.includes("Files") && !transfer.files.length)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const busy = this.readingImages || this.sending.has(thread.id);
+      if (event.type === "drop") {
+        view.classList.remove("file-hover");
+        if (!busy && transfer.files.length) void this.addPictures(thread.id, Array.from(transfer.files));
+      } else {
+        transfer.dropEffect = busy ? "none" : "copy";
+        view.classList.toggle("file-hover", !busy);
+      }
+    };
+    for (const type of ["dragenter", "dragover", "drop"] as const) {
+      view.addEventListener(type, handleFiles, true);
+    }
+    view.addEventListener("dragleave", event => {
+      if (!(event.relatedTarget instanceof Node && view.contains(event.relatedTarget))) {
+        view.classList.remove("file-hover");
+      }
+    });
 
     const header = document.createElement("div");
     header.className = "header thread";
@@ -1864,7 +1895,7 @@ export class Sidebar {
       const item = document.createElement("div"); item.className = "image-preview";
       const picture = document.createElement("img"); picture.src = image.previewDataUrl; picture.alt = image.name;
       const remove = document.createElement("button"); remove.type = "button";
-      remove.textContent = "×"; remove.setAttribute("aria-label", `Remove ${image.name}`); remove.disabled = isSending;
+      remove.textContent = "×"; remove.setAttribute("aria-label", `Remove ${image.name}`); remove.disabled = isSending || this.readingImages;
       remove.addEventListener("click", () => {
         this.imageDrafts.set(thread.id, images.filter(i => i.id !== image.id)); this.render(); this.focusComposer();
       });
@@ -1878,8 +1909,6 @@ export class Sidebar {
     attach.addEventListener("click", () => picker.click());
     const composer = document.createElement("div");
     composer.className = "composer";
-    composer.addEventListener("dragover", e => { e.preventDefault(); e.stopPropagation(); });
-    composer.addEventListener("drop", e => { e.preventDefault(); e.stopPropagation(); void this.addPictures(thread.id, Array.from(e.dataTransfer?.files || [])); });
     const input = document.createElement("textarea");
     input.rows = 1;
     input.placeholder = "Ask about this snippet…";

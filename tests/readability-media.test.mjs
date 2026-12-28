@@ -66,6 +66,15 @@ try {
  };
  const result=await completeViaChatGptSession({accessToken:'token',userAgent:'test'},request);
  assert(result.ok,result.error);assert.equal(posted.messages[0].content.content_type,'multimodal_text');assert.equal(posted.messages[0].content.parts[0].asset_pointer,'file-service://f1');assert.equal(posted.messages[0].metadata.attachments[0].id,'f1');
+ assert.equal(posted.model,'auto');
+ let posts=0;
+ globalThis.fetch=async url=>{
+   if(url.includes('chat-requirements'))return Response.json({token:'requirements'});
+   assert(url.endsWith('/conversation'));posts++;
+   return new Response('Forbidden',{status:403});
+ };
+ const denied=await completeViaChatGptSession({accessToken:'token',userAgent:'test'},{...request,images:[]});
+ assert.equal(denied.ok,false);assert.match(denied.error,/HTTP 403/);assert.equal(posts,1);
  const {completeViaClaudeSession}=await load('background/claude-session');
  globalThis.fetch=async(url,init={})=>{
    if(url.endsWith('/organizations'))return Response.json([{uuid:'org',capabilities:['chat']}]);
@@ -96,6 +105,20 @@ try {
  const originalCreate=document.createElement.bind(document);
  document.createElement=(tag,...args)=>{const node=originalCreate(tag,...args); if(tag==='canvas'){node.getContext=()=>({fillRect(){},drawImage(){}});node.toDataURL=type=>`data:${type};base64,YWJj`;}return node;};
  const file=new File(['test'],'photo.jpg',{type:'image/jpeg'});
+ assert.equal(document.getElementById(HOST_ID).style.getPropertyValue('--accent'),'#3b82f6');
+ const drag=(type,files,types=['Files'])=>{
+   const event=new window.Event(type,{bubbles:true,cancelable:true,composed:true});
+   Object.defineProperty(event,'dataTransfer',{value:{files,types}});
+   shadow.querySelector('.messages').dispatchEvent(event);
+   return event.defaultPrevented;
+ };
+ assert(!drag('dragover',[],['text/plain']));
+ assert(drag('dragover',[]));assert(shadow.querySelector('.file-hover'));
+ assert(drag('drop',[file]));await new Promise(r=>setTimeout(r,20));
+ assert(!shadow.querySelector('.file-hover'));assert.equal(shadow.querySelectorAll('.image-preview').length,1);
+ assert(!sent);shadow.querySelector('.image-preview button').click();
+ drag('drop',[new File(['bad'],'bad.pdf',{type:'application/pdf'})]);
+ await new Promise(r=>setTimeout(r,20));assert.match(shadow.querySelector('.status').textContent,/PNG/);
  const paste=new window.Event('paste',{bubbles:true,cancelable:true});Object.defineProperty(paste,'clipboardData',{value:{files:[file]}});shadow.querySelector('textarea').dispatchEvent(paste);await new Promise(r=>setTimeout(r,20));
  assert.equal(shadow.querySelectorAll('.image-preview').length,1);
  shadow.querySelector('.send').click();await new Promise(r=>setTimeout(r,20));
